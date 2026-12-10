@@ -69,4 +69,4 @@ python -m unittest discover -s tests
 
 ## License
 
-MIT (provisional).
+Apache-2.0, see [LICENSE](LICENSE).
