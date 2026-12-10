@@ -1,0 +1,22 @@
+# Run from the examples/ directory: python ../doc_claims.py claims.toml --lang en
+[[claim]]
+id = "functions"
+file = "README.md"
+quote = "The app defines 3 functions"
+expected = 3
+cmd = "grep -c '^def ' src/app.py"
+
+[[claim]]
+id = "data-lines"
+file = "README.md"
+quote = "The data file has 4 lines"
+expected = 4
+cmd = "wc -l src/data.txt"
+
+[[claim]]
+id = "wrong-on-purpose"
+file = "README.md"
+quote = "There are 10 functions"
+expected = 10
+tol = 0
+cmd = "grep -c def src/app.py"
