@@ -21,13 +21,9 @@ Chaque chiffre cité est relié à la commande qui le recalcule.
 
 Un README annonce « 150 modules » ou « 24 règles ». Le code avance, la phrase reste, et personne ne le voit. `doc-claims` fait de chacun de ces chiffres un contrôle : une commande qui recalcule le nombre, la valeur annoncée et une tolérance. L'outil lance les commandes, compare, affiche un tableau et sort avec le code 1 si un chiffre a dérivé.
 
-```mermaid
-flowchart LR
-  D["Documentation<br/>« 150 modules »"] --> C["claims.toml<br/>expected = 150<br/>cmd = grep, wc, git..."]
-  C --> R["doc-claims<br/>lance chaque commande"]
-  R --> O["OK<br/>code de sortie 0"]
-  R --> K["ECART<br/>code de sortie 1"]
-```
+<p align="center">
+  <img alt="Fonctionnement de doc-claims : pour chaque affirmation, contrôle des fichiers et de la liste blanche, exécution de la commande, puis comparaison du premier nombre affiché avec la valeur attendue ; la phrase du document n'est pas relue" src="docs/img/how-it-works.fr.svg" width="640">
+</p>
 
 C'est un seul fichier Python, qui n'utilise que la bibliothèque standard.
 

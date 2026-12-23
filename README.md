@@ -21,13 +21,9 @@ Every figure you quote is linked to the command that recomputes it.
 
 A README says "150 modules" or "24 rules". The code moves on, the sentence does not, and nobody notices. `doc-claims` turns each of these figures into a check: a command that recomputes the number, the value you announced, and a tolerance. It runs the commands, compares, prints a table, and exits with code 1 if any figure has drifted.
 
-```mermaid
-flowchart LR
-  D["Documentation<br/>'150 modules'"] --> C["claims.toml<br/>expected = 150<br/>cmd = grep, wc, git..."]
-  C --> R["doc-claims<br/>runs each command"]
-  R --> O["OK<br/>exit code 0"]
-  R --> K["ECART<br/>exit code 1"]
-```
+<p align="center">
+  <img alt="How doc-claims works: for each claim it checks the files, the command allowlist, runs the command and compares the first number printed with the expected value; the sentence in the document is not read" src="docs/img/how-it-works.en.svg" width="640">
+</p>
 
 It is a single Python file that uses only the standard library.
 
