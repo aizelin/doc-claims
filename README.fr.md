@@ -126,9 +126,9 @@ python -m unittest discover -s tests
 
 Signalez les problèmes de sécurité en privé, comme l'explique [SECURITY.md](SECURITY.md). Pour citer l'outil : [CITATION.cff](CITATION.cff).
 
-## Projets liés
+## Projet lié
 
-`doc-claims` vient d'[Aizelin](https://github.com/aizelin/aizelin), un ordinateur RISC-V formellement vérifié. Voir aussi [claude-guardrails](https://github.com/aizelin/claude-guardrails), qui fait respecter des règles de travail écrites dans Claude Code.
+`doc-claims` vient d'[Aizelin](https://github.com/aizelin/aizelin), un ordinateur RISC-V formellement vérifié.
 
 ## Licence
 
