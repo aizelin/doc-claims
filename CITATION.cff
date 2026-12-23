@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it using the metadata from this file."
+type: software
+title: "doc-claims"
+abstract: "Check that the numbers quoted in your documentation are still true."
+authors:
+  - name: "The Aizelin authors"
+license: Apache-2.0
+repository-code: "https://github.com/aizelin/doc-claims"
+keywords:
+  - documentation
+  - testing
+  - command-line
