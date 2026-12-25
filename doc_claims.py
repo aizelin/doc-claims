@@ -5,9 +5,10 @@
 
 Each claim of a TOML file has an id, an expected value, a command and an optional
 tolerance. The first number printed by the command is compared with the expected
-value. Commands are pipelines of allowlisted programs. Exit code: 0 no failure, 1 a claim fails, 2 unusable
-configuration. Requires Python >= 3.11 and bash."""
-import argparse, json, os, re, shutil, subprocess, sys, tempfile, uuid
+value. Commands are pipelines of allowlisted programs, started without a shell. Exit
+code: 0 no failure, 1 a claim fails, 2 unusable configuration.
+Requires Python >= 3.11, and Git Bash on Windows."""
+import argparse, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from decimal import Decimal, getcontext
 try:
     import tomllib
@@ -16,6 +17,7 @@ except ImportError:
 
 getcontext().prec = 400     # figures are compared exactly
 TIMEOUT = 120               # seconds per command
+MAX_OUTPUT = 500_000_000    # bytes written by one program
 
 DEFAULT_ALLOW = ["grep", "wc", "git", "python", "python3", "tr", "sort", "uniq", "head", "tail", "cut"]
 GIT_SUB = ("ls-files", "log", "rev-list", "grep", "show", "cat-file")
@@ -23,16 +25,16 @@ CLAIM_KEYS = {"id", "file", "quote", "expected", "tol", "cmd", "format", "unit"}
 SETTINGS_KEYS = {"allow", "check_quotes"}
 LABELS = {
     "fr": dict(head="attendu  obtenu  état", total="{n} affirmations, {bad} écart(s)", skip=", {n} non vérifiée(s)",
-               meta="métacaractère interdit", off="commande hors liste blanche : ", quote="guillemet non fermé",
-               py="python : seulement -c", git="git : sous-commande interdite", none="aucun nombre",
+               meta="syntaxe refusée : ", off="commande hors liste blanche : ", quote="guillemet non fermé",
+               py="python : seulement -c", git="git : sous-commande interdite", opt="option qui écrit ou lance un programme : ", none="aucun nombre",
                unclear="nombre ambigu : ", unit="unité absente : ", lines="plusieurs lignes, nombres différents",
-               time="délai dépassé", exit="code de sortie ", name="nom non déclaré : ", nofile="fichier absent : ",
+               time="délai dépassé", big="sortie trop longue", glob="aucun fichier pour ", exit="code de sortie ", name="nom non déclaré : ", nofile="fichier absent : ",
                absent="citation absente de ", other="la citation donne un autre nombre"),
     "en": dict(head="expected  actual  state", total="{n} claims, {bad} mismatch(es)", skip=", {n} skipped",
-               meta="forbidden metacharacter", off="command not in allowlist: ", quote="unclosed quote",
-               py="python: -c only", git="git: subcommand not allowed", none="no number",
+               meta="syntax not accepted: ", off="command not in allowlist: ", quote="unclosed quote",
+               py="python: -c only", git="git: subcommand not allowed", opt="option that writes or starts a program: ", none="no number",
                unclear="ambiguous number: ", unit="unit not found: ", lines="several lines with different numbers",
-               time="timed out", exit="exit code ", name="undeclared name: ", nofile="missing file: ",
+               time="timed out", big="output too long", glob="no file matches ", exit="exit code ", name="undeclared name: ", nofile="missing file: ",
                absent="quote not found in ", other="the quote gives another number"),
 }
 
@@ -44,94 +46,154 @@ class ConfigError(Exception):
 # ---- commands -----------------------------------------------------------------------
 
 NAME = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+LITERAL = re.compile(r"\{(\{[A-Za-z_][A-Za-z0-9_]*\})\}")      # {{name}} is the text {name}
+
+
+class NoFile(Exception):
+    pass
 
 
 def placeholders(cmd):
-    return NAME.findall(cmd)
+    return NAME.findall(LITERAL.sub("", cmd))
 
 
 def parse_cmd(cmd, vals, lab):
-    """Read `cmd` as bash does. Return (error, script, words of each piped segment).
+    """Split `cmd` into words, as bash does. Return (error, segments of the pipeline).
 
-    Only words, quotes and `|` are accepted. The value of a {name} is escaped for the
-    place where it stands, so that it can never be more than a part of one word."""
-    script, segs, word, state, i = [], [[]], None, "", 0
+    Only words, quotes, `|` and the patterns * ? [...] are known; anything else that bash would
+    interpret is refused. A word is a pair (text, pattern), pattern being None without * ? [."""
+    segs, word, pattern, magic, state, i = [[]], None, "", False, "", 0
+
+    def refuse(what):
+        return lab["meta"] + repr(what), None
+
+    def add(text, special=False):
+        nonlocal word, pattern, magic
+        word = (word or "") + text
+        pattern += text if special else glob.escape(text)
+        magic = magic or special
 
     def end():
-        nonlocal word
+        nonlocal word, pattern, magic
         if word is not None:
-            segs[-1].append(word)
-        word = None
+            segs[-1].append((word, pattern if magic else None))
+        word, pattern, magic = None, "", False
 
     while i < len(cmd):
         c, nxt = cmd[i], cmd[i + 1:i + 2]
-        m = NAME.match(cmd, i)
-        if m and m.group(1) in vals:
-            v = vals[m.group(1)]
-            script.append({"": "'" + v.replace("'", "'\\''") + "'", "'": v.replace("'", "'\\''"),
-                           '"': re.sub(r'([\\"$`])', r"\\\1", v)}[state])
-            word, i = (word or "") + v, m.end()
+        lit, name = LITERAL.match(cmd, i), NAME.match(cmd, i)
+        if lit or name and name[1] in vals:
+            add(lit[1] if lit else vals[name[1]])
+            i = (lit or name).end()
             continue
-        if state != "'" and (c == "`" or c == "$" and nxt and nxt in "({"):
-            return lab["meta"], None, None
-        if state:
-            if c == state:
+        i += 1
+        if state == "'":
+            if c == "'":
                 state = ""
-            elif c == "\\" and state == '"' and nxt:
-                word += nxt
-                script.append(c)
-                c, i = nxt, i + 1
             else:
-                word += c
-        elif c in ";&<>()\n\r" or c == "$" and nxt and nxt in "'\"" or c == "|" and nxt == "|":
-            return lab["meta"], None, None
+                add(c)
+        elif c == "`" or c == "$" and re.match(r"[\w({\[@*#?$!-]", nxt) or c == "$" and not state and nxt in ("'", '"'):
+            return refuse(c + nxt)
+        elif state:
+            if c == '"':
+                state = ""
+            elif c == "\\" and nxt == "\n":
+                return refuse(c + nxt)
+            elif c == "\\" and nxt and nxt in '\\"$`':
+                add(nxt)
+                i += 1
+            else:
+                add(c)
+        elif c in ";&<>(){}\n\r" or c == "#" and word is None or c == "~" and (word or "=")[-1] in "=:" or c == "|" and nxt == "|":
+            return refuse(name[0] if name else c)
         elif c == "|":
             end()
             segs.append([])
         elif c in " \t":
             end()
         elif c in "'\"":
-            state, word = c, word or ""
-        elif c == "\\" and nxt:
-            if nxt in "\r\n":
-                return lab["meta"], None, None
-            word = (word or "") + nxt
-            script.append(c)
-            c, i = nxt, i + 1
+            state = c
+            add("")
+        elif c == "\\":
+            if not nxt or nxt in "\r\n":
+                return refuse(c + nxt)
+            add(nxt)
+            i += 1
+        elif c in "*?[":
+            add(c, True)
+            if c == "[" and nxt == "^":         # bash reads [^a] as [!a]
+                word, pattern, i = word + "^", pattern + "!", i + 1
         else:
-            word = (word or "") + c
-        script.append(c)
-        i += 1
+            add(c)
     if state:
-        return lab["quote"], None, None
+        return lab["quote"], None
     end()
-    return None, "".join(script), segs
+    for text, pat in sum(segs, []):
+        if pat is not None and "\\" in text:      # a separator for Windows, a character elsewhere
+            return refuse(text)
+    return None, segs
 
 
-def check_segments(segs, allow, lab):
-    for w in segs:
-        if not w or w[0] not in allow:
-            return lab["off"] + (w[0] if w else "")
-        if w[0] in ("python", "python3") and (len(w) < 3 or w[1] != "-c"):
-            return lab["py"]
-        if w[0] == "git" and (len(w) < 2 or w[1] not in GIT_SUB):
-            return lab["git"]
+def expand(seg, root):
+    """Arguments of a segment, each pattern replaced by the files it matches."""
+    argv = []
+    for text, pattern in seg:
+        if pattern is None:
+            argv.append(text)
+            continue
+        found = sorted(glob.glob(pattern, root_dir=root))
+        if not found:
+            raise NoFile(text)
+        argv += ["./" + f if f.startswith("-") else f for f in (x.replace(os.sep, "/") for x in found)]
+    return argv
+
+
+def unsafe_option(w):
+    """First argument by which an allowlisted program writes a file or starts another program."""
+    refused = {"sort": r"-[^-ktST]*o|--(o|co)", "git": r"--outp(u|ut)?(=|$)|--ext"}.get(w[0])
+    if w[:2] == ["git", "grep"]:
+        refused = r"-[^-efABCm]*O|--op"
+    for x in w[1:]:
+        if x == "--":
+            break
+        if refused and re.match(refused, x):
+            return x
+    if w[0] == "uniq":                          # uniq INPUT OUTPUT
+        files, rest = [], w[1:]
+        while rest:
+            x = rest.pop(0)
+            if x == "--":
+                files, rest = files + rest, []
+            elif re.fullmatch(r"-[^-fsw]*[fsw]|--(skip|check)-[a-z]+", x):
+                rest = rest[1:]                 # the value of the option
+            elif x[:1] != "-" or x == "-":
+                files.append(x)
+        return files[1] if len(files) > 1 else None
     return None
 
 
+def check_argv(w, allow, lab):
+    if not w or w[0] not in allow:
+        return lab["off"] + (w[0] if w else "")
+    if w[0] in ("python", "python3") and (len(w) < 3 or w[1] != "-c"):
+        return lab["py"]
+    if w[0] == "git" and (len(w) < 2 or w[1] not in GIT_SUB):
+        return lab["git"]
+    bad = unsafe_option(w)
+    return lab["opt"] + bad if bad is not None else None
+
+
 def check_cmd(cmd, allow, vals=None, lab=LABELS["fr"]):
-    """Return why the command is refused, or None."""
-    err, _, segs = parse_cmd(cmd, vals or {}, lab)
-    return err or check_segments(segs, allow, lab)
+    """Return why the command is refused, or None. Patterns are not expanded."""
+    err, segs = parse_cmd(cmd, vals or {}, lab)
+    return err or next((e for e in (check_argv([t for t, _ in s], allow, lab) for s in segs) if e), None)
 
 
 def find_bash():
-    """DOC_CLAIMS_BASH, or bash. On Windows the bash.exe of WSL sees other paths: Git Bash is used."""
+    """DOC_CLAIMS_BASH, or the first bash. On Windows the bash.exe of WSL sees other paths: Git Bash is used."""
     own = os.environ.get("DOC_CLAIMS_BASH")
-    if own:
-        return shutil.which(own)
-    if os.name != "nt":
-        return shutil.which("bash")
+    if own or os.name != "nt":
+        return shutil.which(own or "bash")
     for d in os.environ.get("PATH", "").split(os.pathsep):
         p = os.path.join(d.strip('"'), "bash.exe")
         if d and not re.search(r"\\(system32|sysnative|windowsapps)\\?$", d.replace("/", "\\"), re.I) and os.path.isfile(p):
@@ -145,38 +207,77 @@ def find_bash():
     return None
 
 
-def run(script, root, bash):
-    """Run a checked pipeline. Return (exit codes of its segments, stdout, stderr); codes is None on timeout."""
-    mark = "doc-claims-" + uuid.uuid4().hex
-    # python and python3 are the interpreter running this file: the two names do not exist everywhere.
-    full = ('python() { "$DOC_CLAIMS_PYTHON" "$@"; }\npython3() { "$DOC_CLAIMS_PYTHON" "$@"; }\n'
-            f'{script}\nprintf "\\n{mark} %s" "${{PIPESTATUS[*]}}" >&2\n')
-    env = dict(os.environ, DOC_CLAIMS_PYTHON=sys.executable, PYTHONUTF8="1",
-               MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*")   # Git Bash must not rewrite arguments
-    # Files, not pipes: after a timeout, a surviving child would keep a pipe open.
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        p = subprocess.Popen([bash, "-c", full], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+# Windows: grep and the others come with Git Bash and do not read a Windows command line as Python writes it.
+# This constant script takes the arguments from a file; the text of a claim is never on its command line.
+LAUNCHER = 'mapfile -d "" -t a < "$DOC_CLAIMS_ARGV" && exec "${a[@]}"'
+
+
+def stop(p):
+    """Stop a program and those it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdin=subprocess.DEVNULL, capture_output=True)
+    else:
         try:
-            rc = p.wait(timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            return None, "", ""
-        texts = []
-        for f in (out, err):
-            f.seek(0)
-            texts.append(f.read().decode("utf-8", "replace"))
-    e, found, codes = texts[1].rpartition("\n" + mark)
-    return ([int(x) for x in codes.split()] if found else [rc or 1]), texts[0], (e if found else texts[1]).strip()
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    p.kill()
+    p.wait()
 
 
-def failed(codes, segs):
-    """First exit code that is a failure, or 0."""
-    for i, rc in enumerate(codes):
-        w = segs[i] if i < len(segs) else [""]
-        no_match = rc == 1 and (w[0] == "grep" or w[:2] == ["git", "grep"])
-        closed_early = rc == 141 and i < len(codes) - 1     # SIGPIPE: `head` has read enough
-        if rc and not no_match and not closed_early:
+def start(argv, root, bash, tmp, **files):
+    env = dict(os.environ, PYTHONUTF8="1", MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*")
+    if argv[0] in ("python", "python3"):        # the two names do not exist everywhere
+        argv = [sys.executable] + argv[1:]
+    elif os.name == "nt":
+        env["DOC_CLAIMS_ARGV"] = os.path.join(tmp, "argv").replace(os.sep, "/")
+        env.pop("BASH_ENV", None)
+        with open(env["DOC_CLAIMS_ARGV"], "wb") as f:
+            f.write(b"".join(a.encode() + b"\0" for a in argv))
+        argv = [bash, "-c", LAUNCHER]
+    return subprocess.Popen(argv, cwd=root, env=env, start_new_session=os.name != "nt", **files)
+
+
+def run(cmds, root, bash=None):
+    """Run the programs one after the other, each reading the whole output of the previous one.
+
+    Return (exit codes, output, errors); the codes are "time" or "big" if a program was stopped."""
+    limit, codes = time.monotonic() + TIMEOUT, []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, tempfile.TemporaryFile() as err:
+        data = open(os.devnull, "rb")
+        try:
+            for argv in cmds:
+                out = tempfile.TemporaryFile()
+                try:
+                    p = start(argv, root, bash, tmp, stdin=data, stdout=out, stderr=err)
+                except (OSError, ValueError) as e:
+                    out.close()
+                    return codes + [127], "", str(e)
+                data.close()
+                data = out
+                while True:
+                    try:
+                        codes.append(p.wait(timeout=0.2))
+                        break
+                    except subprocess.TimeoutExpired:
+                        why = "time" if time.monotonic() > limit else "big" if os.fstat(out.fileno()).st_size > MAX_OUTPUT else ""
+                        if why:
+                            stop(p)
+                            return why, "", ""
+                    except BaseException:
+                        stop(p)
+                        raise
+                out.seek(0)
+            err.seek(0)
+            return codes, data.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace").strip()
+        finally:
+            data.close()
+
+
+def failed(codes, cmds):
+    """First exit code that is a failure, or 0. `grep` without a match is not one."""
+    for rc, w in zip(codes, cmds):
+        if rc and not (rc == 1 and (w[0] == "grep" or w[:2] == ["git", "grep"])):
             return rc
     return 0
 
@@ -255,6 +356,22 @@ def read_output(out, claim, lab):
     return found[0][0], None
 
 
+# A number as it stands in a text, with its sign, its separators and the letters stuck to it.
+WRITTEN = re.compile(r"""(?:(?<![\w)\]])[-\u2212])?
+    (?: (?<![^\W_])(?<!\d[.,_'\u2019])\d{1,3}(?:[ ]\d{3})+(?!\d) | (?<![^\W_])[^\W_]*\d[^\W_]* )
+    (?:[.,_'\u2019]\d[^\W_]*)*""", re.X)
+
+
+def quoted(quote, doc):
+    """`150 modules` is not a quote of `1 150 modules`: a quote does not cut a number."""
+    spans, at = [m.span() for m in WRITTEN.finditer(doc)], doc.find(quote)
+    while at >= 0:
+        if not any(a < edge < b for a, b in spans for edge in (at, at + len(quote))):
+            return True
+        at = doc.find(quote, at + 1)
+    return False
+
+
 def check_quote(claim, root, lab):
     """The document must contain the quote, and a quote with figures must give the expected one."""
     if "file" not in claim:
@@ -267,10 +384,7 @@ def check_quote(claim, root, lab):
     with open(path, encoding="utf-8-sig", errors="replace") as f:
         doc = " ".join(f.read().split())
     quote = " ".join(claim["quote"].split())
-    # `3 lines` is not a quote of `13 lines`
-    left = r"(?<!\d)(?<!\d[.,])" if quote[:1].isdigit() else ""
-    right = r"(?!\d|[.,]\d)" if quote[-1:].isdigit() else ""
-    if not quote or not re.search(left + re.escape(quote) + right, doc):
+    if not quoted(quote, doc):
         return lab["absent"] + claim["file"]
     values = {v for fmt in ("auto", "en", "fr") for v, _, _ in numbers(quote, fmt) if v is not None}
     if values and all(abs(v - claim["expected"]) > claim.get("tol", 0) for v in values):
@@ -287,26 +401,34 @@ def evaluate(claims, root, allow, vals, lab, bash, quotes=False):
             res.append(dict(id=c["id"], expected=c["expected"], got=got, status=status))
         names = placeholders(c["cmd"])
         unknown = [n for n in names if n not in vals]
-        err, script, segs = parse_cmd(c["cmd"], vals, lab)
-        err = err or check_segments(segs, allow, lab)
-        if err:
-            add("REFUS", err)
-            continue
         if unknown:
             add("ERREUR", lab["name"] + unknown[0])
+            continue
+        err = check_cmd(c["cmd"], allow, vals, lab)
+        if err:
+            add("REFUS", err)
             continue
         stale = check_quote(c, root, lab) if quotes else None
         if stale:
             add("PERIME", stale)
             continue
-        if any(not os.path.exists(vals[n]) for n in names):
+        if any(not vals[n] or not os.path.exists(vals[n]) for n in names):
             add("SKIP", "-")
             continue
-        codes, out, stderr = run(script, root, bash)
-        if codes is None:
-            add("ERREUR", lab["time"])
+        try:
+            cmds = [expand(seg, root) for seg in parse_cmd(c["cmd"], vals, lab)[1]]
+        except NoFile as e:
+            add("ERREUR", lab["glob"] + str(e))
             continue
-        rc = failed(codes, segs)
+        err = next((e for e in (check_argv(w, allow, lab) for w in cmds) if e), None)     # the files are now known
+        if err:
+            add("REFUS", err)
+            continue
+        codes, out, stderr = run(cmds, root, bash)
+        if isinstance(codes, str):
+            add("ERREUR", lab[codes])
+            continue
+        rc = failed(codes, cmds)
         if rc:
             add("ERREUR", lab["exit"] + str(rc) + (": " + stderr.splitlines()[0] if stderr else ""))
             continue
@@ -342,7 +464,7 @@ def load(path):
     allow = settings.get("allow", DEFAULT_ALLOW)
     need(isinstance(allow, list) and all(isinstance(x, str) for x in allow), "allow: list of strings expected")
     need(isinstance(settings.get("check_quotes", False), bool), "check_quotes: true or false expected")
-    need(isinstance(vars_, dict) and all(isinstance(v, str) for v in vars_.values()), "[vars]: strings expected")
+    need(isinstance(vars_, dict) and all(isinstance(v, str) and "\0" not in v for v in vars_.values()), "[vars]: strings expected")
     need(isinstance(claims, list) and claims, "no [[claim]]")
     seen = set()
     for n, c in enumerate(claims, 1):
@@ -351,7 +473,8 @@ def load(path):
         for k in ("id", "expected", "cmd"):
             need(k in c, f"{where}: missing key {k}")
         for k in ("id", "cmd", "file", "quote", "unit", "format"):
-            need(k not in c or isinstance(c[k], str) and c[k].strip(), f"{where}: {k}: non-empty string expected")
+            need(k not in c or isinstance(c[k], str) and c[k].strip() and "\0" not in c[k],
+                 f"{where}: {k}: non-empty string expected")
         need(c["id"] not in seen, f"{where}: duplicate id")
         seen.add(c["id"])
         need(number(c["expected"]), f"{where}: expected: finite number expected")
@@ -395,9 +518,9 @@ def main(argv=None):
         root = os.path.abspath(a.root or os.getcwd())
         if not os.path.isdir(root):
             raise ConfigError("missing directory: " + root)
-        bash = find_bash()
-        if not bash:
-            raise ConfigError("bash not found (set DOC_CLAIMS_BASH)")
+        bash = find_bash() if os.name == "nt" else None
+        if os.name == "nt" and not bash:
+            raise ConfigError("Git Bash not found (set DOC_CLAIMS_BASH)")
     except ConfigError as e:
         print("doc-claims: " + str(e), file=sys.stderr)
         return 2
@@ -408,7 +531,9 @@ def main(argv=None):
     for k in {*vars_, *(n for c in claims for n in placeholders(c["cmd"]))}:
         # CLAIMS_KB: older name of DOC_CLAIMS_KB
         v = os.environ.get("DOC_CLAIMS_" + k.upper()) or (k == "kb" and os.environ.get("CLAIMS_KB")) or vars_.get(k)
-        if v:
+        if v == "":                 # declared, no value: SKIP unless the environment gives one
+            vals[k] = ""
+        elif v:
             vals[k] = os.path.join(root, os.path.expanduser(v)).replace(os.sep, "/")
     rows = evaluate(claims, root, allow, vals, lab, bash, settings.get("check_quotes", False))
     skipped = sum(r["status"] == "SKIP" for r in rows)
