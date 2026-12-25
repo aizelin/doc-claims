@@ -54,27 +54,34 @@ To use it in your own project, copy `doc_claims.py` into the repository and writ
 ```toml
 [settings]                 # optional
 allow = ["grep", "wc"]     # replaces the default allowlist
+check_quotes = true        # default false: also look for `quote` in `file`
 
 [vars]                     # optional: files used as {name} in commands
 summary = "build/summary.txt"
 
 [[claim]]
 id = "modules"             # unique name, used by --only
-file = "docs/overview.md"  # where the figure is quoted (informational)
-quote = "150 modules"      # the quoted text (informational)
+file = "docs/overview.md"  # where the figure is quoted
+quote = "150 modules"      # the quoted text
 expected = 150
 tol = 0                    # optional absolute tolerance, default 0
 cmd = "grep -E '^built' {summary}"
+format = "en"              # optional: how to read `1,234` in the output, "en" or "fr"
+unit = "modules"           # optional: text that must follow the number in the output
 ```
 
-The first number printed by `cmd` is compared with `expected`. The claim passes if `|actual - expected| <= tol`.
+Paths are relative to `--root`. An unknown key, a duplicate `id` or a file without any `[[claim]]` is an error.
 
-`{name}` in a command is replaced by the path in `[vars]`, or by the environment variable `DOC_CLAIMS_NAME`. If the file does not exist, the claim is `SKIP`.
+The first number printed by `cmd` is compared with `expected`, exactly. The claim passes if `|actual - expected| <= tol`.
+`12 480`, `1,234,567`, `1_000`, `5,83`, `1e-05` and `0xff` are read as numbers; the `8` of `T8` is not. `1,234` alone can be
+read in two ways: it is an error unless `format` is given.
+
+`{name}` in a command is replaced by the path in `[vars]`, or by the environment variable `DOC_CLAIMS_NAME`. If the file does not exist, the claim is `SKIP`. A name declared nowhere is an error.
 
 ## Usage
 
 ```text
-python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--json] [--lang fr|en]
+python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--strict] [--json] [--lang fr|en]
 ```
 
 | Option | Meaning |
@@ -82,35 +89,42 @@ python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--json]
 | `--root DIR` | directory where commands run (default: current directory) |
 | `--only ID` | check only this claim (repeatable) |
 | `--allow CMD` | add a command to the allowlist (repeatable) |
-| `--json` | machine-readable output: `total`, `failures`, `claims[]` with `id`, `expected`, `got`, `status` |
+| `--strict` | a `SKIP` fails the run |
+| `--json` | machine-readable output: `total`, `failures`, `skipped`, `claims[]` with `id`, `expected`, `got`, `status` |
 | `--lang fr\|en` | language of the text output (default: `fr`) |
 
 | State | Meaning | Fails the run |
 |---|---|:-:|
 | `OK` | the figure is still true, within the tolerance | no |
 | `ECART` | mismatch | **yes** |
-| `ERREUR` | the command printed no number | **yes** |
+| `ERREUR` | the command failed or took more than 120 s, or its output has no number, an ambiguous one, or lines that disagree | **yes** |
+| `PERIME` | with `check_quotes`: the quote is no longer in the document, or gives another number | **yes** |
 | `REFUS` | command refused by the allowlist | **yes** |
-| `SKIP` | a required file is missing | no |
+| `SKIP` | a required file is missing | only with `--strict` |
 
-The exit code is 1 if at least one claim fails, otherwise 0, so the command can be used as it is in a Git hook or a CI job.
+The exit code is 1 if at least one claim fails, 2 if the configuration cannot be used, otherwise 0, so the command can be used as it is in a Git hook or a CI job.
 
 ## Safety
 
 Commands are checked before running:
 
-- no `;`, `&`, `<`, `>`, backticks or `$(...)` outside quotes;
+- one pipeline only: no `;`, `&`, `||`, `<`, `>`, parenthesis or line break outside quotes, and no backtick, `$(...)` or `${...}` outside single quotes;
 - every piped segment must start with an allowlisted command. Default: `grep wc git python python3 tr sort uniq head tail cut`;
-- `git` is limited to `ls-files log rev-list grep show cat-file`, and `python` to `python -c`.
+- `git` is limited to `ls-files log rev-list grep show cat-file`, and `python` to `python -c`. `python` and `python3` are the interpreter that runs `doc_claims.py`.
+
+A command that fails is an `ERREUR` even if it printed a number, anywhere in the pipeline. Two cases are not failures: `grep` without a match, and a program stopped by `head`.
+
+On Windows, Git Bash is used, not the `bash.exe` of WSL. `DOC_CLAIMS_BASH` names another one.
 
 > [!WARNING]
 > This check is a guard against accidents, not a sandbox. Only run configurations you trust.
 
 ## Limits
 
-- Only numbers are compared, and only the first one printed by the command.
-- `file` and `quote` are informational: the tool does not check that the sentence is still in the document.
-- A `SKIP` does not fail the run. Read the table if a missing file matters to you.
+- Only numbers are compared, and only the first one printed by the command. `3 100` is read as 3100: select one column of `wc` with `cut` or an option.
+- Without `check_quotes`, `file` and `quote` are informational: the tool does not check that the sentence is still in the document.
+- Units are not converted.
+- Without `--strict`, a `SKIP` does not fail the run. Read the table if a missing file matters to you.
 
 ## Contributing
 

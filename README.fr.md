@@ -54,27 +54,34 @@ Pour l'utiliser dans un projet, copiez `doc_claims.py` dans le dépôt et écriv
 ```toml
 [settings]                 # facultatif
 allow = ["grep", "wc"]     # remplace la liste blanche par défaut
+check_quotes = true        # false par défaut : cherche aussi `quote` dans `file`
 
 [vars]                     # facultatif : fichiers utilisés sous la forme {nom}
 summary = "build/summary.txt"
 
 [[claim]]
 id = "modules"             # nom unique, utilisé par --only
-file = "docs/overview.md"  # où le chiffre est cité (indicatif)
-quote = "150 modules"      # le texte cité (indicatif)
+file = "docs/overview.md"  # où le chiffre est cité
+quote = "150 modules"      # le texte cité
 expected = 150
 tol = 0                    # tolérance absolue facultative, 0 par défaut
 cmd = "grep -E '^built' {summary}"
+format = "en"              # facultatif : lecture de `1,234` dans la sortie, "en" ou "fr"
+unit = "modules"           # facultatif : texte qui doit suivre le nombre dans la sortie
 ```
 
-Le premier nombre affiché par `cmd` est comparé à `expected`. L'affirmation passe si `|obtenu - attendu| <= tol`.
+Les chemins partent de `--root`. Une clé inconnue, un `id` en double ou un fichier sans `[[claim]]` est une erreur.
 
-Dans une commande, `{nom}` est remplacé par le chemin donné dans `[vars]`, ou par la variable d'environnement `DOC_CLAIMS_NOM`. Si le fichier n'existe pas, l'affirmation est `SKIP`.
+Le premier nombre affiché par `cmd` est comparé à `expected`, sans arrondi. L'affirmation passe si `|obtenu - attendu| <= tol`.
+`12 480`, `1,234,567`, `1_000`, `5,83`, `1e-05` et `0xff` sont lus comme des nombres ; le `8` de `T8` ne l'est pas. `1,234` seul
+se lit de deux façons : c'est une erreur sans `format`.
+
+Dans une commande, `{nom}` est remplacé par le chemin donné dans `[vars]`, ou par la variable d'environnement `DOC_CLAIMS_NOM`. Si le fichier n'existe pas, l'affirmation est `SKIP`. Un nom déclaré nulle part est une erreur.
 
 ## Utilisation
 
 ```text
-python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--json] [--lang fr|en]
+python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--strict] [--json] [--lang fr|en]
 ```
 
 | Option | Sens |
@@ -82,35 +89,42 @@ python doc_claims.py CLAIMS.toml [--root DIR] [--only ID] [--allow CMD] [--json]
 | `--root DIR` | dossier où les commandes s'exécutent (par défaut : dossier courant) |
 | `--only ID` | ne contrôle que cette affirmation (répétable) |
 | `--allow CMD` | ajoute une commande à la liste blanche (répétable) |
-| `--json` | sortie pour programme : `total`, `failures`, `claims[]` avec `id`, `expected`, `got`, `status` |
+| `--strict` | un `SKIP` fait échouer le contrôle |
+| `--json` | sortie pour programme : `total`, `failures`, `skipped`, `claims[]` avec `id`, `expected`, `got`, `status` |
 | `--lang fr\|en` | langue de la sortie texte (`fr` par défaut) |
 
 | État | Sens | Fait échouer |
 |---|---|:-:|
 | `OK` | le chiffre est encore vrai, à la tolérance près | non |
 | `ECART` | le chiffre ne correspond plus | **oui** |
-| `ERREUR` | la commande n'a affiché aucun nombre | **oui** |
+| `ERREUR` | la commande a échoué ou dépassé 120 s, ou sa sortie n'a aucun nombre, un nombre ambigu ou des lignes qui se contredisent | **oui** |
+| `PERIME` | avec `check_quotes` : la citation n'est plus dans le document, ou donne un autre nombre | **oui** |
 | `REFUS` | commande refusée par la liste blanche | **oui** |
-| `SKIP` | un fichier nécessaire manque | non |
+| `SKIP` | un fichier nécessaire manque | seulement avec `--strict` |
 
-Le code de sortie est 1 si au moins une affirmation échoue, sinon 0 : la commande s'utilise telle quelle dans un hook Git ou une intégration continue.
+Le code de sortie est 1 si au moins une affirmation échoue, 2 si la configuration est inutilisable, sinon 0 : la commande s'utilise telle quelle dans un hook Git ou une intégration continue.
 
 ## Sûreté
 
 Les commandes sont contrôlées avant d'être lancées :
 
-- pas de `;`, `&`, `<`, `>`, accent grave ni `$(...)` hors des guillemets ;
+- un seul tube : pas de `;`, `&`, `||`, `<`, `>`, parenthèse ni saut de ligne hors des guillemets, et pas d'accent grave, de `$(...)` ni de `${...}` hors des apostrophes ;
 - chaque segment d'un tube commence par une commande de la liste blanche. Par défaut : `grep wc git python python3 tr sort uniq head tail cut` ;
-- `git` est limité à `ls-files log rev-list grep show cat-file`, et `python` à `python -c`.
+- `git` est limité à `ls-files log rev-list grep show cat-file`, et `python` à `python -c`. `python` et `python3` désignent l'interpréteur qui exécute `doc_claims.py`.
+
+Une commande qui échoue donne `ERREUR` même si elle a affiché un nombre, où que ce soit dans le tube. Deux cas ne sont pas des échecs : `grep` sans résultat, et un programme arrêté par `head`.
+
+Sous Windows, c'est Git Bash qui sert, pas le `bash.exe` de WSL. `DOC_CLAIMS_BASH` en désigne un autre.
 
 > [!WARNING]
 > Ce contrôle protège des accidents, ce n'est pas un bac à sable. Ne lancez que des configurations de confiance.
 
 ## Limites
 
-- Seuls des nombres sont comparés, et seulement le premier affiché par la commande.
-- `file` et `quote` sont indicatifs : l'outil ne vérifie pas que la phrase est encore dans le document.
-- Un `SKIP` ne fait pas échouer le contrôle. Lisez le tableau si un fichier manquant compte pour vous.
+- Seuls des nombres sont comparés, et seulement le premier affiché par la commande. `3 100` est lu 3100 : choisissez une colonne de `wc` avec `cut` ou une option.
+- Sans `check_quotes`, `file` et `quote` sont indicatifs : l'outil ne vérifie pas que la phrase est encore dans le document.
+- Les unités ne sont pas converties.
+- Sans `--strict`, un `SKIP` ne fait pas échouer le contrôle. Lisez le tableau si un fichier manquant compte pour vous.
 
 ## Contribuer
 
