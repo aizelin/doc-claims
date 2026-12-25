@@ -123,6 +123,7 @@ On Windows, the programs of Git Bash are used, not those of WSL. They are starte
 
 What it does not stop:
 
+- the configuration chooses its own allowlist, so running it is running code: do not run one from a pull request you have not read;
 - `python -c` runs any code, and it is in the default allowlist. For a stricter check, set `allow` without `python` and `python3`;
 - a program you add to the allowlist is trusted with all its options (`awk`, `find -exec`, `sed` can start programs or write files);
 - the allowed programs can read any file you can read, and are looked up in your `PATH`;

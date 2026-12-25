@@ -153,9 +153,7 @@ def unsafe_option(w):
     refused = {"sort": r"-[^-ktST]*o|--(o|co)", "git": r"--outp(u|ut)?(=|$)|--ext"}.get(w[0])
     if w[:2] == ["git", "grep"]:
         refused = r"-[^-efABCm]*O|--op"
-    for x in w[1:]:
-        if x == "--":
-            break
+    for x in w[1:]:                             # past "--" too: it may be the value of an option (sort -T -- -o f)
         if refused and re.match(refused, x):
             return x
     if w[0] == "uniq":                          # uniq INPUT OUTPUT
@@ -209,7 +207,8 @@ def find_bash():
 
 # Windows: grep and the others come with Git Bash and do not read a Windows command line as Python writes it.
 # This constant script takes the arguments from a file; the text of a claim is never on its command line.
-LAUNCHER = 'mapfile -d "" -t a < "$DOC_CLAIMS_ARGV" && exec "${a[@]}"'
+# /usr/bin comes first: sort.exe of Windows is another program.
+LAUNCHER = 'PATH="/usr/bin:$PATH"; mapfile -d "" -t a < "$DOC_CLAIMS_ARGV" && exec "${a[@]}"'
 
 
 def stop(p):

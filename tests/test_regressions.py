@@ -277,5 +277,26 @@ class Skip(Base):
         self.assertEqual(self.cli(toml, "--strict")[0], 1)
 
 
+class AfterReview(Base):
+    def test_option_after_a_double_dash_that_is_a_value(self):
+        for c in ("sort -T -- -o g.txt f.txt", "git grep --no-index -e -- -O'touch pwn;'"):
+            with self.subTest(c):
+                self.assertIsNotNone(d.check_cmd(c, {"sort", "git"}))
+        for c in ("sort -T -- f.txt", "git grep --no-index -e -- f.txt"):
+            with self.subTest(c):
+                self.assertIsNone(d.check_cmd(c, {"sort", "git"}))
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_sort_is_not_the_one_of_windows(self):
+        self.write("d.txt", "b\na\nb\n")
+        git = os.path.dirname(os.path.dirname(d.find_bash()))
+        old = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        os.environ["PATH"] = os.pathsep.join([os.path.join(os.environ["SystemRoot"], "System32"), os.path.join(git, "usr", "bin"),
+                                              os.path.join(git, "bin"), old])
+        rc, out, err = self.cli("[[claim]]\nid = \"x\"\nexpected = 2\ncmd = \"sort d.txt | uniq | wc -l\"\n")
+        self.assertEqual(rc, 0, out + err)
+
+
 if __name__ == "__main__":
     unittest.main()

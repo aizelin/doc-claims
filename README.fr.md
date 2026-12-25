@@ -123,6 +123,7 @@ Sous Windows, ce sont les programmes de Git Bash qui servent, pas ceux de WSL. U
 
 Ce qu'il n'arrête pas :
 
+- la configuration choisit elle-même sa liste blanche : la lancer, c'est exécuter du code. Ne lancez pas celle d'une pull request que vous n'avez pas relue ;
 - `python -c` exécute n'importe quel code, et il est dans la liste blanche par défaut. Pour un contrôle plus strict, donnez un `allow` sans `python` ni `python3` ;
 - un programme ajouté à la liste blanche est accepté avec toutes ses options (`awk`, `find -exec`, `sed` peuvent lancer des programmes ou écrire des fichiers) ;
 - les programmes permis peuvent lire tout fichier que vous pouvez lire, et sont cherchés dans votre `PATH` ;
